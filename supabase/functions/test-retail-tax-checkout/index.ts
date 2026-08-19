@@ -15,6 +15,21 @@ const US_STATES = new Set([
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const CONTROL_PATTERN = /[\x00-\x1F\x7F]/;
+const CENSUS_ENDPOINT = "https://geocoding.geo.census.gov/geocoder/geographies/address";
+
+type CensusLookup = {
+  outcome: "exact" | "unmatched" | "review_required";
+  matchedAddress?: string;
+  stateCode?: string;
+  stateFips?: string;
+  stateName?: string;
+  countyFips?: string;
+  countyName?: string;
+  placeFips?: string | null;
+  placeName?: string | null;
+  longitude?: number;
+  latitude?: number;
+};
 
 function respond(origin: string, status: number, body: Record<string, unknown>) {
   return Response.json(body, {
@@ -48,6 +63,101 @@ function textValue(value: unknown): string {
 
 function validText(value: string, minimum: number, maximum: number): boolean {
   return value.length >= minimum && value.length <= maximum && !CONTROL_PATTERN.test(value);
+}
+
+function firstRecord(value: unknown): Record<string, unknown> | null {
+  return Array.isArray(value) && value.length > 0 && typeof value[0] === "object" && value[0] !== null
+    ? value[0] as Record<string, unknown>
+    : null;
+}
+
+function recordValue(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null ? value as Record<string, unknown> : {};
+}
+
+function finiteNumber(value: unknown): number | null {
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+async function lookupCensusAddress(address: {
+  line1: string;
+  city: string;
+  region: string;
+  postalCode: string;
+}): Promise<CensusLookup> {
+  const url = new URL(CENSUS_ENDPOINT);
+  url.search = new URLSearchParams({
+    street: address.line1,
+    city: address.city,
+    state: address.region,
+    zip: address.postalCode,
+    benchmark: "Public_AR_Current",
+    vintage: "Current_Current",
+    format: "json",
+  }).toString();
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers: { "Accept": "application/json" },
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timeout);
+  }
+
+  if (!response.ok) throw new Error(`CENSUS_HTTP_${response.status}`);
+  const payload = recordValue(await response.json());
+  const result = recordValue(payload.result);
+  const matches = Array.isArray(result.addressMatches) ? result.addressMatches : [];
+  if (matches.length === 0) return { outcome: "unmatched" };
+  if (matches.length !== 1) return { outcome: "review_required" };
+
+  const match = recordValue(matches[0]);
+  const geographies = recordValue(match.geographies);
+  const state = firstRecord(geographies.States);
+  const county = firstRecord(geographies.Counties);
+  const place = firstRecord(geographies["Incorporated Places"])
+    ?? firstRecord(geographies["Census Designated Places"]);
+  const coordinates = recordValue(match.coordinates);
+  const stateCode = textValue(state?.STUSAB).toUpperCase();
+  const stateFips = textValue(state?.STATE || state?.GEOID);
+  const countyFips = textValue(county?.COUNTY);
+  const placeFips = textValue(place?.PLACE);
+  const longitude = finiteNumber(coordinates.x);
+  const latitude = finiteNumber(coordinates.y);
+  const matchedAddress = textValue(match.matchedAddress);
+
+  const coreEvidenceValid =
+    stateCode === address.region &&
+    /^[0-9]{2}$/.test(stateFips) &&
+    /^[0-9]{3}$/.test(countyFips) &&
+    validText(textValue(state?.NAME), 2, 120) &&
+    validText(textValue(county?.NAME), 2, 120) &&
+    validText(matchedAddress, 5, 240) &&
+    longitude !== null && latitude !== null;
+
+  if (!coreEvidenceValid) return { outcome: "review_required" };
+
+  return {
+    outcome: "exact",
+    matchedAddress,
+    stateCode,
+    stateFips,
+    stateName: textValue(state?.NAME),
+    countyFips,
+    countyName: textValue(county?.NAME),
+    placeFips: /^[0-9]{5}$/.test(placeFips) ? placeFips : null,
+    placeName: /^[0-9]{5}$/.test(placeFips) && validText(textValue(place?.NAME), 2, 120)
+      ? textValue(place?.NAME)
+      : null,
+    longitude,
+    latitude,
+  };
 }
 
 Deno.serve(async (req) => {
@@ -225,10 +335,60 @@ Deno.serve(async (req) => {
     return respond(origin, 409, { ok: false, error: "TEST_PREFLIGHT_REJECTED" });
   }
 
+  let censusLookupPerformed = false;
+  let addressResolution: Record<string, unknown> = {
+    lookup_status: "lookup_failed",
+    approval_status: "not_recorded",
+    jurisdictions: [],
+    collection_authorized: false,
+    production_authorized: false,
+  };
+  let finalPreflight = result;
+
+  try {
+    const census = await lookupCensusAddress({ line1, city, region, postalCode });
+    censusLookupPerformed = true;
+    const { data: recorded, error: recordError } = await admin.rpc(
+      "record_test_census_address_resolution_v1",
+      {
+        p_order_id: result.test_order_id,
+        p_customer_organization_id: organizationId,
+        p_authenticated_user_id: user.id,
+        p_lookup_outcome: census.outcome,
+        p_matched_address: census.matchedAddress ?? null,
+        p_matched_state_code: census.stateCode ?? null,
+        p_state_fips: census.stateFips ?? null,
+        p_state_name: census.stateName ?? null,
+        p_county_fips: census.countyFips ?? null,
+        p_county_name: census.countyName ?? null,
+        p_place_fips: census.placeFips ?? null,
+        p_place_name: census.placeName ?? null,
+        p_longitude: census.longitude ?? null,
+        p_latitude: census.latitude ?? null,
+        p_census_query_reference: "benchmark=Public_AR_Current;vintage=Current_Current",
+      },
+    );
+    if (recordError || !recorded) {
+      console.error("TEST Census evidence record failed", {
+        code: recordError?.code,
+        message: recordError?.message,
+      });
+    } else {
+      addressResolution = recorded.address_resolution ?? addressResolution;
+      finalPreflight = recorded.preflight ?? result;
+    }
+  } catch (error) {
+    console.error("TEST Census lookup failed", {
+      message: error instanceof Error ? error.message : "UNKNOWN_LOOKUP_ERROR",
+    });
+  }
+
   return respond(origin, 200, {
     ok: true,
     environment: "test",
-    preflight: result,
+    preflight: finalPreflight,
+    address_resolution: addressResolution,
+    census_geocoder_called: censusLookupPerformed,
     payment_provider_called: false,
     production_authorized: false,
   });
